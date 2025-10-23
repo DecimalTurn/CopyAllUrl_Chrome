@@ -1,81 +1,96 @@
+// Import external scripts for service worker
+importScripts('vendor/jquery-1.7.2_min.js', 'vendor/encoder.js');
+
 /**
-* Gére l'accès au presse papier
-* (on est obligé de passer par la background page pour y accéder, cf: http://stackoverflow.com/questions/6925073/copy-paste-not-working-in-chrome-extension)
-*/
+ * Clipboard operations - Updated for Manifest V3
+ * Using content script for clipboard access
+ */
 Clipboard = {
 	/**
-	* Ecrit la chaîne passée en paramètre dans le presse papier (fonction "Copier")
-	*
-	* On a pas accès au presse papier via l'API Google Chrome,
-	* donc l'astuce consiste à placer le texte à copier dans un <textarea>,
-	* de sélectionner tout le contenu de ce <textarea>, et de copier.
-	*
-	* @param String str Chaîne à copier dans le presse-papier
-	* @param Bool extended_mime Indique si on doit copier le type MIME text/html en plus du texte brut
-	*/
-	write: function(str, extended_mime){
+	 * Write string to clipboard using content script
+	 * @param {String} str String to copy to clipboard
+	 * @param {Boolean} extended_mime Whether to copy HTML MIME type in addition to plain text
+	 */
+	write: async function(str, extended_mime) {
 		if(str == '' || str == undefined){
 			str = '<empty>';
 		}
 		
-		// Copie par défaut, via le clipboardBuffer
-		clipboardBuffer.val(str);
-		clipboardBuffer.select();
-		
-		// Copie via l'API (clipboardData)
-		var oncopyBackup = document.oncopy;
-		document.oncopy = function(e){
-			// Si on n'utilise pas le type MIME html, on sort tout de suite pour laisser la main à la méthode par défaut : clipboardBuffer
-			if( typeof extended_mime == "undefined" || extended_mime != true ){
-				return;
+		try {
+			// Get the active tab
+			const [tab] = await chrome.tabs.query({active: true, currentWindow: true});
+			
+			// Send message to content script to handle clipboard write
+			const response = await chrome.tabs.sendMessage(tab.id, {
+				action: 'writeClipboard',
+				text: str,
+				html: extended_mime ? str : null
+			});
+			
+			if (!response.success) {
+				console.error('Failed to write to clipboard:', response.error);
 			}
-			e.preventDefault();
-			e.clipboardData.setData("text/html", str);
-			e.clipboardData.setData("text/plain", str);
-		};
-		document.execCommand('copy');
-		document.oncopy = oncopyBackup;
+		} catch (error) {
+			console.error('Failed to write to clipboard:', error);
+		}
 	},
 	
 	/**
-	* Retourne le contenu du presse papier (String)
-	*/
-	read: function(){
-		clipboardBuffer.val('');
-		clipboardBuffer.select();
-		document.execCommand('paste')
-		return clipboardBuffer.val();
+	 * Read from clipboard using content script
+	 * @returns {Promise<String>} Content from clipboard
+	 */
+	read: async function() {
+		try {
+			// Get the active tab
+			const [tab] = await chrome.tabs.query({active: true, currentWindow: true});
+			
+			// Send message to content script to handle clipboard read
+			const response = await chrome.tabs.sendMessage(tab.id, {
+				action: 'readClipboard'
+			});
+			
+			if (response.success) {
+				return response.text || '';
+			} else {
+				console.error('Failed to read from clipboard:', response.error);
+				return '';
+			}
+		} catch (error) {
+			console.error('Failed to read from clipboard:', error);
+			return '';
+		}
 	}
 };
 
 /**
-* Objet qui gère les actions (clic sur liens de fonctionnalités dans popup.html)
+* Object that handles actions (clicks on functionality links in popup.html)
 */
 Action = {
 	/**
-	* Copie les URLs de la fenêtre passé en paramètre dans le presse papier
-	* @param opt.window  : fenêtre dont on copie les URL
-	* @param opt.gaEvent : données nécessaires à la génération le l'event ga (action, label, actionMeta)
+	* Copy URLs from the specified window to clipboard
+	* @param {Object} opt Options object
+	* @param {Object} opt.window Window to copy URLs from
+	* @param {Object} opt.gaEvent Data needed for GA event generation (action, label, actionMeta)
 	*/
-	copy: function(opt){
-		// Par défaut, on récupère tous les onglets de la fenêtre opt.window
+	copy: async function(opt){
+		// By default, get all tabs from window opt.window
 		var tabQuery = {windowId: opt.window.id};
 		
-		// Si "Copy tabs from all windows" est coché, suppression du filtre sur fenêtre courante
+		// If "Copy tabs from all windows" is checked, remove filter on current window
 		try {
 			if (localStorage["walk_all_windows"] == "true") {
 				tabQuery.windowId = null;
 			}
 		} catch(ex) {}
 		
-		chrome.tabs.query(tabQuery, function(tabs){
-			// Récupération configuration
+		chrome.tabs.query(tabQuery, async function(tabs){
+			// Get configuration
 			var format = localStorage['format'] ? localStorage['format'] : 'text';
 			var highlighted_tab_only = localStorage['highlighted_tab_only'] == 'true' ? true : false;
 			var extended_mime = typeof localStorage['mime'] != 'undefined' && localStorage['mime'] == 'html' ? true : false;
 			var outputText = '';
 			
-			// Filtrage des onglets
+			// Filter tabs
 			var tabs_filtered = [];
 			for (var i=0; i < tabs.length; i++) {
 				if( highlighted_tab_only && !tabs[i].highlighted ) continue;
@@ -83,7 +98,7 @@ Action = {
 			}
 			tabs = tabs_filtered;
 			
-			// Génération des données copiées
+			// Generate copied data
 			if( format == 'html' ){
 				outputText = CopyTo.html(tabs);
 			} else if( format == 'custom' ) {
@@ -96,8 +111,17 @@ Action = {
 				extended_mime = false;
 			}
 			
-			// Copie la liste d'URL dans le presse papier
-			Clipboard.write(outputText, extended_mime);
+			// Copy URL list to clipboard
+			await Clipboard.write(outputText, extended_mime);
+			
+			// Tell popup the number of URLs copied for display in popup
+			chrome.runtime.sendMessage({type: "copy", copied_url: tabs.length});
+			
+			// Tracking event
+			_gaq.push(['_setCustomVar', 3, 'ActionMeta', opt.gaEvent.actionMeta]);
+			_gaq.push(['_trackEvent', 'Action', opt.gaEvent.action, opt.gaEvent.label, tabs.length]);
+		});
+	},
 			
 			// Indique à la popup le nombre d'URL copiées, pour affichage dans la popup
 			chrome.runtime.sendMessage({type: "copy", copied_url: tabs.length});
@@ -109,26 +133,27 @@ Action = {
 	},
 	
 	/**
-	* Ouvre toutes les URLs du presse papier dans des nouveaux onglets
-	* @param opt.gaEvent : données nécessaires à la génération le l'event ga (action, label, actionMeta)
+	* Open all URLs from clipboard in new tabs
+	* @param {Object} opt Options object
+	* @param {Object} opt.gaEvent Data needed for GA event generation (action, label, actionMeta)
 	*/
-	paste: function(opt){
-		var clipboardString = Clipboard.read();
+	paste: async function(opt){
+		var clipboardString = await Clipboard.read();
 		
-		// Extraction des URL, soit ligne par ligne, soit intelligent paste
+		// Extract URLs, either line by line or intelligent paste
 		if( localStorage["intelligent_paste"] == "true" ){
 			var urlList = clipboardString.match(/(https?|ftp|ssh|mailto):\/\/[a-z0-9\/:%_+.,#?!@&=-]+/gi);
 		} else {
 			var urlList = clipboardString.split("\n");
 		}
 		
-		// Si urlList est vide, on affiche un message d'erreur et on sort
+		// If urlList is empty, show error message and exit
 		if (urlList == null) {
 			chrome.runtime.sendMessage({type: "paste", errorMsg: "No URL found in the clipboard"});
 			return;
 		}
 		
-		// Extraction de l'URL pour les lignes au format HTML (<a...>#url</a>)
+		// Extract URL for HTML format lines (<a...>#url</a>)
 		$.each(urlList, function(key, val){
 			var matches = val.match(new RegExp('<a[^>]+href="([^"]+)"', 'i'));
 			try{
@@ -138,7 +163,7 @@ Action = {
 			urlList[key] = jQuery.trim(urlList[key]);
 		});
 		
-		// Suppression des URLs non conformes
+		// Remove invalid URLs
 		urlList = urlList.filter(function(url){
 			if( url == "" || url == undefined ){
 				return false;
@@ -146,12 +171,12 @@ Action = {
 			return true;
 		});
 		
-		// Ouverture de toutes les URLs dans des onglets
+		// Open all URLs in tabs
 		$.each(urlList, function(key, val){
 			chrome.tabs.create({url: val});
 		});
 		
-		// Indique à la popup de se fermer
+		// Tell popup to close
 		chrome.runtime.sendMessage({type: "paste"});
 		
 		// Tracking event
@@ -233,7 +258,7 @@ CopyTo = {
 };
 
 /**
-* Raccourci clavier
+* Keyboard shortcut handling
 */
 chrome.commands.onCommand.addListener(function(command){
 	switch(command){
@@ -259,6 +284,20 @@ chrome.commands.onCommand.addListener(function(command){
 });
 
 /**
+* Message handling from popup and other parts of the extension
+*/
+chrome.runtime.onMessage.addListener(function(request, sender, sendResponse) {
+	if (request.action === 'copy') {
+		Action.copy({window: request.window, gaEvent: request.gaEvent});
+	} else if (request.action === 'paste') {
+		Action.paste({gaEvent: request.gaEvent});
+	} else if (request.action === 'checkRecentUpdate') {
+		sendResponse({recentUpdate: UpdateManager.recentUpdate()});
+	}
+	return true; // Keep message channel open for async response
+});
+
+/**
 * Update notification
 */
 UpdateManager = {
@@ -276,13 +315,13 @@ UpdateManager = {
 		return false;
 	},
 	
-	/** Défini le badge si une mise à jour a eu lieu récemment */
+	/** Set the badge if an update occurred recently */
 	setBadge: function(){
 		if (!UpdateManager.recentUpdate()) {
-			chrome.browserAction.setBadgeText({text: ''});
+			chrome.action.setBadgeText({text: ''});
 			return;
 		}
-		chrome.browserAction.setBadgeText({text: 'NEW'});
+		chrome.action.setBadgeText({text: 'NEW'});
 	}
 };
 UpdateManager.setBadge();
@@ -384,27 +423,22 @@ AnalyticsHelper = {
 		return serialized;
 	},
 	
-	/** Charge google analytics (ga.js) dans le document passé en paramètre */
-	gaLoad: function(doc){
-		var ga = doc.createElement('script'); ga.type = 'text/javascript'; ga.async = true;
-		ga.src = 'https://ssl.google-analytics.com/ga.js';
-		var s = doc.getElementsByTagName('script')[0]; s.parentNode.insertBefore(ga, s);
+	/** Load google analytics (ga.js) - Updated for service worker */
+	gaLoad: function(){
+		// Note: In Manifest V3 service workers, we can't manipulate DOM
+		// GA loading will need to be handled differently or replaced with GA4
+		// For now, keeping minimal analytics structure
+		console.log('Analytics would be loaded here');
 	},
 	
-	/** Identifiant du compte google analytics */
+	/** Google analytics account ID */
 	gaAccount: 'UA-30512078-5'
 };
 
-// Chargement google analytics
+// Load google analytics - Updated for service worker
 var _gaq = _gaq || [];
 _gaq.push(['_setAccount', AnalyticsHelper.gaAccount]);
 _gaq.push(['_setCustomVar', 1, 'Version', chrome.runtime.getManifest().version, 2]);
 _gaq.push(['_setCustomVar', 2, 'Settings', AnalyticsHelper.getShortSettings(), 2]);
 _gaq.push(['_trackPageview']);
-AnalyticsHelper.gaLoad(document);
-
-jQuery(function($){
-	// Au chargement de la page, on créé une textarea qui va servir à lire et à écrire dans le presse papier
-	clipboardBuffer = $('<textarea id="clipboardBuffer"></textarea>');
-	clipboardBuffer.appendTo('body');
-});
+// Note: GA loading will need to be updated for service workers
